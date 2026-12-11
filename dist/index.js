@@ -247,6 +247,8 @@ function handleAuth(ws, authority, commandId, spaceId, leaseToken, otp) {
         safeSend(ws, { type: "error", commandId, code: r.code, message: r.message });
     }
 }
+/** Cap on how much of a refused upgrade's body is printed. */
+const REFUSAL_BODY_BYTES = 2048;
 function connect(config, cwd, authority) {
     let backoff = 1000;
     const maxBackoff = 30000;
@@ -255,7 +257,35 @@ function connect(config, cwd, authority) {
     function tryConnect() {
         const wsUrl = config.url.replace(/^http/, "ws") + "/connector/" + config.key + "/uplink";
         console.log(`Connecting to ${wsUrl}...`);
-        ws = new WebSocket(wsUrl);
+        const socket = ws = new WebSocket(wsUrl);
+        // A refused upgrade (e.g. 503 at a connection limit) carries a plain-text
+        // body saying which limit and what to do; print it, then let onclose retry.
+        // The body may never finish, so whichever of end/close/error/timeout comes
+        // first prints and terminates, once; terminate() fires onclose.
+        socket.on("unexpected-response", (_req, res) => {
+            const chunks = [];
+            let size = 0;
+            let finished = false;
+            const finish = () => {
+                if (finished)
+                    return;
+                finished = true;
+                clearTimeout(timer);
+                const body = Buffer.concat(chunks).subarray(0, REFUSAL_BODY_BYTES).toString("utf8").trim();
+                console.log(`Connection refused: HTTP ${res.statusCode}${body ? `: ${body}` : ""}`);
+                socket.terminate();
+            };
+            const timer = setTimeout(finish, 5000);
+            res.on("data", (chunk) => {
+                if (size >= REFUSAL_BODY_BYTES)
+                    return;
+                chunks.push(chunk);
+                size += chunk.length;
+            });
+            res.on("end", finish);
+            res.on("close", finish);
+            res.on("error", finish);
+        });
         ws.onopen = () => {
             console.log("Connected. Ready for commands.");
             lastPong = Date.now();
@@ -370,11 +400,14 @@ function connect(config, cwd, authority) {
                     return;
             }
         };
-        ws.onclose = () => {
+        ws.onclose = (event) => {
             // The uplink is gone: the provider has dropped every session, so all
             // in-flight commands are orphaned. Reap them before reconnecting.
             reapAllCommands();
-            console.log(`Disconnected. Reconnecting in ${backoff / 1000}s...`);
+            const reason = event.code === 1009
+                ? ": sent a frame over the server's 128 KiB limit; this connector is outdated or non-standard, update it"
+                : event.reason ? `: ${event.reason}` : "";
+            console.log(`Disconnected (code ${event.code}${reason}). Reconnecting in ${backoff / 1000}s...`);
             setTimeout(tryConnect, backoff);
             backoff = Math.min(backoff * 2, maxBackoff);
         };
