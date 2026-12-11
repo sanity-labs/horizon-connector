@@ -252,11 +252,16 @@ const REFUSAL_BODY_BYTES = 2048;
 /**
  * Render peer-supplied text (a refusal body or close reason) as one terminal-
  * safe line of at most REFUSAL_BODY_BYTES UTF-8 bytes: C0/C1 controls (ESC,
- * CR, LF, TAB, DEL, ...) become visible \xNN escapes, and a cut, here or
+ * CR, LF, TAB, DEL, ...) and the U+2028/U+2029 line separators become visible
+ * \xNN / \uNNNN escapes, and a cut, here or
  * upstream (`cut`), ends in "…" within the budget, never mid-character.
  */
+function escapeChar(c) {
+    const code = c.charCodeAt(0);
+    return code <= 0xff ? `\\x${code.toString(16).padStart(2, "0")}` : `\\u${code.toString(16).padStart(4, "0")}`;
+}
 function formatPeerText(text, cut = false) {
-    const pieces = Array.from(text.trim(), (c) => /[\x00-\x1f\x7f-\x9f]/.test(c) ? `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}` : c);
+    const pieces = Array.from(text.trim(), (c) => /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(c) ? escapeChar(c) : c);
     const line = pieces.join("");
     if (!cut && Buffer.byteLength(line) <= REFUSAL_BODY_BYTES)
         return line;

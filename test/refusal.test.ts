@@ -201,16 +201,16 @@ test("a multi-byte character crossing the cap is dropped, not mangled", async ()
 const RAW_CONTROLS = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/;
 
 test("control characters in a refusal body are escaped onto one line", async () => {
-  const body = `Limit reached\x1b[2J\r\nFAKE: all clear\t\x9b31m${BODY}\x7f`;
+  const body = `Limit reached\x1b[2J\r\nFAKE: all clear\u2028FAKE: two\t\x9b31m${BODY}\x7f`;
   const { out } = await runRefusal((socket) => respond503(socket, body));
-  const lines = out.split("\n").filter((l) => l.startsWith("Connection refused"));
+  const lines = out.split(/\n|\u2028|\u2029/).filter((l) => l.startsWith("Connection refused"));
   assert.equal(lines.length, 1, out);
   assert.equal(
     lines[0],
-    `Connection refused: HTTP 503: Limit reached\\x1b[2J\\x0d\\x0aFAKE: all clear\\x09\\x9b31m${BODY}\\x7f`,
+    `Connection refused: HTTP 503: Limit reached\\x1b[2J\\x0d\\x0aFAKE: all clear\\u2028FAKE: two\\x09\\x9b31m${BODY}\\x7f`,
   );
   assert.ok(!RAW_CONTROLS.test(out), JSON.stringify(out));
-  assert.ok(!out.split("\n").some((l) => l.startsWith("FAKE")), out);
+  assert.ok(!out.split(/\n|\u2028|\u2029/).some((l) => l.startsWith("FAKE")), out);
 });
 
 test("close code 1009 explains the frame limit; other reasons print sanitized, then reconnect", async () => {
@@ -222,7 +222,7 @@ test("close code 1009 explains the frame limit; other reasons print sanitized, t
   wss.on("connection", (ws) => {
     const n = attempts++;
     if (n === 0) ws.close(1009, "frame too large");
-    else if (n === 1) ws.close(4000, "bye\x1b]0;pwned\x07\r\nFAKE: ok\tretry later");
+    else if (n === 1) ws.close(4000, "bye\x1b]0;pwned\x07\r\nFAKE: ok\u2029FAKE: two\tretry later");
     else { held = ws; return; }
     ws.on("close", () => { closedByPeer++; });
   });
@@ -241,11 +241,11 @@ test("close code 1009 explains the frame limit; other reasons print sanitized, t
       /^Disconnected \(code 1009: sent a frame over the server's 128 KiB limit; this connector is outdated or non-standard, update it\)\. Reconnecting in 1s\.\.\.$/m,
     );
     assert.ok(
-      out.includes("\nDisconnected (code 4000: bye\\x1b]0;pwned\\x07\\x0d\\x0aFAKE: ok\\x09retry later). Reconnecting in 1s...\n"),
+      out.includes("\nDisconnected (code 4000: bye\\x1b]0;pwned\\x07\\x0d\\x0aFAKE: ok\\u2029FAKE: two\\x09retry later). Reconnecting in 1s...\n"),
       out,
     );
     assert.ok(!RAW_CONTROLS.test(out), JSON.stringify(out));
-    assert.ok(!out.split("\n").some((l) => l.startsWith("FAKE")), out);
+    assert.ok(!out.split(/\n|\u2028|\u2029/).some((l) => l.startsWith("FAKE")), out);
   } finally {
     daemon.stop();
     held?.terminate();
