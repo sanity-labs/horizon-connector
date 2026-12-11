@@ -247,6 +247,35 @@ function handleAuth(ws, authority, commandId, spaceId, leaseToken, otp) {
         safeSend(ws, { type: "error", commandId, code: r.code, message: r.message });
     }
 }
+/** Cap on how much of a refused upgrade's body is read and printed. */
+const REFUSAL_BODY_BYTES = 2048;
+/**
+ * Render peer-supplied text (a refusal body or close reason) as one terminal-
+ * safe line of at most REFUSAL_BODY_BYTES UTF-8 bytes: C0/C1 controls (ESC,
+ * CR, LF, TAB, DEL, ...) and the U+2028/U+2029 line separators become visible
+ * \xNN / \uNNNN escapes, and a cut, here or
+ * upstream (`cut`), ends in "…" within the budget, never mid-character.
+ */
+function escapeChar(c) {
+    const code = c.charCodeAt(0);
+    return code <= 0xff ? `\\x${code.toString(16).padStart(2, "0")}` : `\\u${code.toString(16).padStart(4, "0")}`;
+}
+function formatPeerText(text, cut = false) {
+    const pieces = Array.from(text.trim(), (c) => /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(c) ? escapeChar(c) : c);
+    const line = pieces.join("");
+    if (!cut && Buffer.byteLength(line) <= REFUSAL_BODY_BYTES)
+        return line;
+    const budget = REFUSAL_BODY_BYTES - Buffer.byteLength("…");
+    let out = "";
+    let bytes = 0;
+    for (const piece of pieces) {
+        bytes += Buffer.byteLength(piece);
+        if (bytes > budget)
+            break;
+        out += piece;
+    }
+    return out + "…";
+}
 function connect(config, cwd, authority) {
     let backoff = 1000;
     const maxBackoff = 30000;
@@ -255,7 +284,39 @@ function connect(config, cwd, authority) {
     function tryConnect() {
         const wsUrl = config.url.replace(/^http/, "ws") + "/connector/" + config.key + "/uplink";
         console.log(`Connecting to ${wsUrl}...`);
-        ws = new WebSocket(wsUrl);
+        const socket = ws = new WebSocket(wsUrl);
+        // A refused upgrade (e.g. 503 at a connection limit) carries a plain-text
+        // body saying which limit and what to do; print it, then let onclose retry.
+        // The body may never finish, so whichever of end/close/error/timeout comes
+        // first prints and terminates, once; terminate() fires onclose.
+        socket.on("unexpected-response", (_req, res) => {
+            const prefix = Buffer.alloc(REFUSAL_BODY_BYTES);
+            let size = 0;
+            let cut = false;
+            let finished = false;
+            const finish = () => {
+                if (finished)
+                    return;
+                finished = true;
+                clearTimeout(timer);
+                // When the cap cut the body, stream: true drops a character split at
+                // the cut instead of decoding it to U+FFFD.
+                const text = new TextDecoder().decode(prefix.subarray(0, size), { stream: cut });
+                const body = formatPeerText(text, cut);
+                console.log(`Connection refused: HTTP ${res.statusCode}${body ? `: ${body}` : ""}`);
+                socket.terminate();
+            };
+            const timer = setTimeout(finish, 5000);
+            res.on("data", (chunk) => {
+                const copied = chunk.copy(prefix, size);
+                size += copied;
+                if (copied < chunk.length)
+                    cut = true;
+            });
+            res.on("end", finish);
+            res.on("close", finish);
+            res.on("error", finish);
+        });
         ws.onopen = () => {
             console.log("Connected. Ready for commands.");
             lastPong = Date.now();
@@ -370,11 +431,14 @@ function connect(config, cwd, authority) {
                     return;
             }
         };
-        ws.onclose = () => {
+        ws.onclose = (event) => {
             // The uplink is gone: the provider has dropped every session, so all
             // in-flight commands are orphaned. Reap them before reconnecting.
             reapAllCommands();
-            console.log(`Disconnected. Reconnecting in ${backoff / 1000}s...`);
+            const reason = event.code === 1009
+                ? ": sent a frame over the server's 128 KiB limit; this connector is outdated or non-standard, update it"
+                : event.reason ? `: ${formatPeerText(event.reason)}` : "";
+            console.log(`Disconnected (code ${event.code}${reason}). Reconnecting in ${backoff / 1000}s...`);
             setTimeout(tryConnect, backoff);
             backoff = Math.min(backoff * 2, maxBackoff);
         };
