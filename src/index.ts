@@ -334,7 +334,8 @@ const REFUSAL_BODY_BYTES = 2048;
 
 /**
  * Render peer-supplied text (a refusal body or close reason) as one terminal-
- * safe line of at most REFUSAL_BODY_BYTES UTF-8 bytes: C0/C1 controls (ESC,
+ * safe line of at most REFUSAL_BODY_BYTES UTF-8 bytes, with the daemon secret
+ * redacted first (a proxy may reflect the request headers): C0/C1 controls (ESC,
  * CR, LF, TAB, DEL, ...) and the U+2028/U+2029 line separators become visible
  * \xNN / \uNNNN escapes, and a cut, here or
  * upstream (`cut`), ends in "…" within the budget, never mid-character.
@@ -344,8 +345,30 @@ function escapeChar(c: string): string {
   return code <= 0xff ? `\\x${code.toString(16).padStart(2, "0")}` : `\\u${code.toString(16).padStart(4, "0")}`;
 }
 
-function formatPeerText(text: string, cut = false): string {
-  const pieces = Array.from(text.trim(), (c) =>
+/** Shortest tail of uncut text that counts as a cut-off copy of the secret. */
+const MIN_REDACTED_PREFIX = 8;
+
+/**
+ * Replace every copy of `secret` in peer text with "[redacted]", plus a
+ * leading part of it that ends the text, as left when a cap cut a reflected
+ * Authorization header: any length when our body cap cut it (`cut`), at least
+ * MIN_REDACTED_PREFIX characters otherwise (a peer-side cut).
+ */
+function redactSecret(text: string, secret: string | undefined, cut: boolean): string {
+  if (!secret) return text;
+  let out = text.trimEnd().split(secret).join("[redacted]");
+  const min = cut ? 1 : MIN_REDACTED_PREFIX;
+  for (let n = Math.min(secret.length - 1, out.length); n >= min; n--) {
+    if (out.endsWith(secret.slice(0, n))) {
+      out = out.slice(0, -n) + "[redacted]";
+      break;
+    }
+  }
+  return out;
+}
+
+function formatPeerText(text: string, secret: string | undefined, cut = false): string {
+  const pieces = Array.from(redactSecret(text, secret, cut).trim(), (c) =>
     /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(c) ? escapeChar(c) : c,
   );
   const line = pieces.join("");
@@ -393,7 +416,7 @@ function connect(config: ConnectConfig, cwd: string, authority: LeaseAuthority |
         // When the cap cut the body, stream: true drops a character split at
         // the cut instead of decoding it to U+FFFD.
         const text = new TextDecoder().decode(prefix.subarray(0, size), { stream: cut });
-        const body = formatPeerText(text, cut);
+        const body = formatPeerText(text, config.secret, cut);
         console.log(`Connection refused: HTTP ${res.statusCode}${body ? `: ${body}` : ""}`);
         socket.terminate();
       };
@@ -531,7 +554,7 @@ function connect(config: ConnectConfig, cwd: string, authority: LeaseAuthority |
       reapAllCommands();
       const reason = event.code === 1009
         ? ": sent a frame over the server's 128 KiB limit; this connector is outdated or non-standard, update it"
-        : event.reason ? `: ${formatPeerText(event.reason)}` : "";
+        : event.reason ? `: ${formatPeerText(event.reason, config.secret)}` : "";
       console.log(`Disconnected (code ${event.code}${reason}). Reconnecting in ${backoff / 1000}s...`);
       setTimeout(tryConnect, backoff);
       backoff = Math.min(backoff * 2, maxBackoff);
