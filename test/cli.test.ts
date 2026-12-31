@@ -8,7 +8,7 @@
 
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
@@ -237,6 +237,8 @@ test("first run stores a secret, derives the printed ID from it, and never print
   assert.equal(stored.key, deriveConnectorId(stored.secret!));
   assert.match(r.stdout, new RegExp(`^Connector ID: ${stored.key}$`, "m"));
   assert.equal(statSync(join(r.home, ".horizon-connector", "cli-test.json")).mode & 0o777, 0o600);
+  assert.equal(statSync(join(r.home, ".horizon-connector")).mode & 0o777, 0o700);
+  assert.deepEqual(readdirSync(join(r.home, ".horizon-connector")), ["cli-test.json"], "no temp file left behind");
   assert.ok(!(r.stdout + r.stderr).includes(stored.secret!), "secret must not be printed");
   assert.doesNotMatch(r.stdout, /legacy/);
 
@@ -270,6 +272,25 @@ test("--new-id on a legacy config writes a secret and derived ID, keeps slug and
   assert.match(r.stdout, new RegExp(`^Horizon server: ${UNREACHABLE_URL}$`, "m"));
   assert.doesNotMatch(r.stdout, /legacy/);
   assert.ok(!(r.stdout + r.stderr).includes(stored.secret!), "secret must not be printed");
+});
+
+test("--new-id replaces the file: a descriptor opened on the old 0644 file cannot read the new secret", async () => {
+  const home = writeLegacyConfig("cli-test", UNREACHABLE_URL, "aB3dE6fG9hJk");
+  const path = join(home, ".horizon-connector", "cli-test.json");
+  const before = readFileSync(path, "utf8");
+  const oldFd = openSync(path, "r");
+  try {
+    await startCli(["cli-test", "--new-id"], /^Working directory: /m, home);
+    const stored = readConfig(home, "cli-test");
+    assert.match(stored.secret ?? "", /^[A-Za-z0-9_-]{43}$/);
+    const throughOld = readFileSync(oldFd, "utf8");
+    assert.equal(throughOld, before);
+    assert.ok(!throughOld.includes(stored.secret!), "old descriptor must not see the new secret");
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+    assert.deepEqual(readdirSync(join(home, ".horizon-connector")), ["cli-test.json"], "no temp file left behind");
+  } finally {
+    closeSync(oldFd);
+  }
 });
 
 test("--new-id rotates an authenticated identity", async () => {

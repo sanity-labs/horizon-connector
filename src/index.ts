@@ -11,7 +11,19 @@
  * and is only needed for self-hosted or non-production deployments.
  */
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  fchmodSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
+import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { hostname } from "node:os";
@@ -53,7 +65,7 @@ interface ConnectConfig {
 
 function configDir(): string {
   const dir = join(homedir(), ".horizon-connector");
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
   return dir;
 }
 
@@ -71,11 +83,29 @@ function loadConfig(slug: string): ConnectConfig | null {
   }
 }
 
+/**
+ * Write the config to a fresh, exclusively created 0600 file in the same
+ * directory and rename it over the destination. Rewriting the existing file in
+ * place would let a descriptor opened on it earlier (e.g. on a legacy 0644
+ * file) read the new secret; a new inode is unreachable through old ones.
+ */
 function saveConfig(config: ConnectConfig): void {
   const path = configPath(config.slug);
-  writeFileSync(path, JSON.stringify(config, null, 2) + "\n", { mode: 0o600 });
-  // `mode` only applies on create; a rewritten file holding a secret must be 0600 too.
-  chmodSync(path, 0o600);
+  const tmp = join(configDir(), `.${config.slug}.json.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+  let fd: number | undefined;
+  try {
+    fd = openSync(tmp, "wx", 0o600);
+    fchmodSync(fd, 0o600); // the creation mode is subject to the umask
+    writeSync(fd, JSON.stringify(config, null, 2) + "\n");
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
+    renameSync(tmp, path);
+  } catch (e) {
+    if (fd !== undefined) try { closeSync(fd); } catch { /* already closed */ }
+    try { unlinkSync(tmp); } catch { /* never created */ }
+    throw e;
+  }
 }
 
 /** A fresh secret and the Connector ID derived from it. */
