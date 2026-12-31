@@ -341,9 +341,13 @@ function connect(config: ConnectConfig, cwd: string, authority: LeaseAuthority |
     const wsUrl = config.url.replace(/^http/, "ws") + "/connector/" + config.key + "/uplink";
     console.log(`Connecting to ${wsUrl}...`);
 
-    const socket = ws = new WebSocket(wsUrl);
+    // The secret proves ownership of the Connector ID; legacy configs have
+    // none and send no header. Never in the URL, never logged.
+    const headers = config.secret ? { Authorization: "Bearer " + config.secret } : undefined;
+    const socket = ws = new WebSocket(wsUrl, { headers });
 
-    // A refused upgrade (e.g. 503 at a connection limit) carries a plain-text
+    // A refused upgrade (e.g. 503 at a connection limit, 401 for a missing or
+    // wrong secret, 409 for a live legacy uplink) carries a plain-text
     // body saying which limit and what to do; print it, then let onclose retry.
     // The body may never finish, so whichever of end/close/error/timeout comes
     // first prints and terminates, once; terminate() fires onclose.
