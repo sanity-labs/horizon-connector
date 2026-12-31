@@ -10,7 +10,8 @@
  * `--url` defaults to the hosted Horizon service (DEFAULT_URL) on first run
  * and is only needed for self-hosted or non-production deployments.
  */
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fchmodSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync, } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { hostname } from "node:os";
@@ -34,7 +35,7 @@ const LEGACY_ID_CUTOFF = "2027-02-15";
 function configDir() {
     const dir = join(homedir(), ".horizon-connector");
     if (!existsSync(dir))
-        mkdirSync(dir, { recursive: true });
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
     return dir;
 }
 function configPath(slug) {
@@ -51,11 +52,55 @@ function loadConfig(slug) {
         return null;
     }
 }
+/**
+ * Write the config to a fresh, exclusively created 0600 file in the same
+ * directory and rename it over the destination. Rewriting the existing file in
+ * place would let a descriptor opened on it earlier (e.g. on a legacy 0644
+ * file) read the new secret; a new inode is unreachable through old ones.
+ */
 function saveConfig(config) {
     const path = configPath(config.slug);
-    writeFileSync(path, JSON.stringify(config, null, 2) + "\n", { mode: 0o600 });
-    // `mode` only applies on create; a rewritten file holding a secret must be 0600 too.
-    chmodSync(path, 0o600);
+    const tmp = join(configDir(), `.${config.slug}.json.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+    let fd;
+    try {
+        fd = openSync(tmp, "wx", 0o600);
+        fchmodSync(fd, 0o600); // the creation mode is subject to the umask
+        writeSync(fd, JSON.stringify(config, null, 2) + "\n");
+        fsyncSync(fd);
+        closeSync(fd);
+        fd = undefined;
+        renameSync(tmp, path);
+    }
+    catch (e) {
+        if (fd !== undefined)
+            try {
+                closeSync(fd);
+            }
+            catch { /* already closed */ }
+        try {
+            unlinkSync(tmp);
+        }
+        catch { /* never created */ }
+        throw e;
+    }
+}
+/**
+ * True when uplinks to `url` would carry the Bearer secret in cleartext off
+ * this machine: http:// (or ws://) to anything but loopback (127.0.0.0/8, ::1,
+ * localhost).
+ */
+function isCleartextRemote(url) {
+    let parsed;
+    try {
+        parsed = new URL(url);
+    }
+    catch {
+        return false; // not a URL the uplink can dial either
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "ws:")
+        return false;
+    const host = parsed.hostname.toLowerCase();
+    return !(host === "localhost" || host === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host));
 }
 /** A fresh secret and the Connector ID derived from it. */
 function newIdentity() {
@@ -262,7 +307,8 @@ function handleAuth(ws, authority, commandId, spaceId, leaseToken, otp) {
 const REFUSAL_BODY_BYTES = 2048;
 /**
  * Render peer-supplied text (a refusal body or close reason) as one terminal-
- * safe line of at most REFUSAL_BODY_BYTES UTF-8 bytes: C0/C1 controls (ESC,
+ * safe line of at most REFUSAL_BODY_BYTES UTF-8 bytes, with the daemon secret
+ * redacted first (a proxy may reflect the request headers): C0/C1 controls (ESC,
  * CR, LF, TAB, DEL, ...) and the U+2028/U+2029 line separators become visible
  * \xNN / \uNNNN escapes, and a cut, here or
  * upstream (`cut`), ends in "…" within the budget, never mid-character.
@@ -271,8 +317,29 @@ function escapeChar(c) {
     const code = c.charCodeAt(0);
     return code <= 0xff ? `\\x${code.toString(16).padStart(2, "0")}` : `\\u${code.toString(16).padStart(4, "0")}`;
 }
-function formatPeerText(text, cut = false) {
-    const pieces = Array.from(text.trim(), (c) => /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(c) ? escapeChar(c) : c);
+/** Shortest tail of uncut text that counts as a cut-off copy of the secret. */
+const MIN_REDACTED_PREFIX = 8;
+/**
+ * Replace every copy of `secret` in peer text with "[redacted]", plus a
+ * leading part of it that ends the text, as left when a cap cut a reflected
+ * Authorization header: any length when our body cap cut it (`cut`), at least
+ * MIN_REDACTED_PREFIX characters otherwise (a peer-side cut).
+ */
+function redactSecret(text, secret, cut) {
+    if (!secret)
+        return text;
+    let out = text.trimEnd().split(secret).join("[redacted]");
+    const min = cut ? 1 : MIN_REDACTED_PREFIX;
+    for (let n = Math.min(secret.length - 1, out.length); n >= min; n--) {
+        if (out.endsWith(secret.slice(0, n))) {
+            out = out.slice(0, -n) + "[redacted]";
+            break;
+        }
+    }
+    return out;
+}
+function formatPeerText(text, secret, cut = false) {
+    const pieces = Array.from(redactSecret(text, secret, cut).trim(), (c) => /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(c) ? escapeChar(c) : c);
     const line = pieces.join("");
     if (!cut && Buffer.byteLength(line) <= REFUSAL_BODY_BYTES)
         return line;
@@ -317,7 +384,7 @@ function connect(config, cwd, authority) {
                 // When the cap cut the body, stream: true drops a character split at
                 // the cut instead of decoding it to U+FFFD.
                 const text = new TextDecoder().decode(prefix.subarray(0, size), { stream: cut });
-                const body = formatPeerText(text, cut);
+                const body = formatPeerText(text, config.secret, cut);
                 console.log(`Connection refused: HTTP ${res.statusCode}${body ? `: ${body}` : ""}`);
                 socket.terminate();
             };
@@ -452,7 +519,7 @@ function connect(config, cwd, authority) {
             reapAllCommands();
             const reason = event.code === 1009
                 ? ": sent a frame over the server's 128 KiB limit; this connector is outdated or non-standard, update it"
-                : event.reason ? `: ${formatPeerText(event.reason)}` : "";
+                : event.reason ? `: ${formatPeerText(event.reason, config.secret)}` : "";
             console.log(`Disconnected (code ${event.code}${reason}). Reconnecting in ${backoff / 1000}s...`);
             setTimeout(tryConnect, backoff);
             backoff = Math.min(backoff * 2, maxBackoff);
@@ -545,7 +612,9 @@ function main() {
         console.log("            self-hosted Horizon or to change a stored URL)");
         console.log("  --cwd     Working directory for command execution (default: current dir)");
         console.log("  --new-id  Generate a new secret and Connector ID (rotation, or upgrading a");
-        console.log("            legacy ID); re-pair each space with the printed connector set line.");
+        console.log("            legacy ID). Stop the running connector, start it once with your");
+        console.log("            usual command plus --new-id (keep --auth/--lease/--max-lease/");
+        console.log("            --notify/--cwd), then re-pair every space: connector set <slug> <new id>.");
         console.log("  --auth    Enable opt-in lease-token auth ('otp'). Off by default.");
         console.log("  --lease   Default lease duration when a request omits one (default 8h; finite).");
         console.log("  --max-lease");
@@ -602,6 +671,13 @@ function main() {
         }
     }
     let config = loadConfig(slug);
+    // Checked before anything is written: a first run and --new-id create a secret.
+    const targetUrl = url ?? config?.url ?? DEFAULT_URL;
+    if ((!config || newId || config.secret) && isCleartextRemote(targetUrl)) {
+        console.error(`Refusing to send the connector secret in cleartext to ${targetUrl}. ` +
+            "Use an https:// URL (http:// is only allowed for localhost, 127.0.0.0/8 and ::1).");
+        process.exit(1);
+    }
     // The secret is written only to the 0600 config file and never printed.
     if (config && newId) {
         // Only the identity changes on disk; --url stays a per-run override as below.
@@ -610,7 +686,14 @@ function main() {
         if (url)
             config.url = url;
         console.log(`New Connector ID for '${slug}': ${config.key}`);
-        console.log("The previous Connector ID no longer connects from this machine.");
+        console.log(`Re-pair every space that uses '${slug}'; until you do, those spaces route to the old ID.`);
+        console.log(`Rotation is: stop the running '${slug}' connector (it keeps connecting with the old ID), start it once ` +
+            "with your usual command plus --new-id (keep your --auth/--lease/--max-lease/--notify/--cwd flags), " +
+            `then re-pair every space with \`connector set ${slug} <new id>\`.`);
+        if (!authority) {
+            console.log("OTP auth is off in this run. If you normally use --auth otp, stop this connector and start it " +
+                "again with your usual flags (without --new-id) before re-pairing.");
+        }
         console.log(`\nRun in each Horizon space that uses it: connector set ${slug} ${config.key}`);
         console.log("");
     }
@@ -619,8 +702,9 @@ function main() {
             config.url = url;
         console.log(`Horizon connector '${slug}' using stored Connector ID: ${config.key}`);
         if (!config.secret) {
-            console.log(`This Connector ID is a legacy, unauthenticated ID. Before ${LEGACY_ID_CUTOFF} run ` +
-                `\`horizon-connector ${slug} --new-id\` and re-pair with \`connector set ${slug} <new id>\` in each space.`);
+            console.log(`This Connector ID is a legacy, unauthenticated ID. Before ${LEGACY_ID_CUTOFF}: stop this connector, ` +
+                "start it once with your usual command plus --new-id (keep your --auth/--lease/--max-lease/--notify/--cwd flags), " +
+                `then re-pair every space with \`connector set ${slug} <new id>\`.`);
         }
     }
     else {
