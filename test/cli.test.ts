@@ -12,6 +12,9 @@ import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, r
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
+import { createServer, type IncomingMessage } from "node:http";
+import type { AddressInfo } from "node:net";
+import { WebSocketServer, type WebSocket } from "ws";
 import { deriveConnectorId } from "../src/identity.js";
 
 interface Run {
@@ -227,8 +230,18 @@ function writeLegacyConfig(slug: string, url: string, key: string): string {
 }
 
 const LEGACY_NOTICE =
-  "This Connector ID is a legacy, unauthenticated ID. Before 2027-02-15 run `horizon-connector cli-test --new-id` " +
-  "and re-pair with `connector set cli-test <new id>` in each space.";
+  "This Connector ID is a legacy, unauthenticated ID. Before 2027-02-15: stop this connector, " +
+  "start it once with your usual command plus --new-id (keep your --auth/--lease/--max-lease/--notify/--cwd flags), " +
+  "then re-pair every space with `connector set cli-test <new id>`.";
+
+const ROTATION_STEPS =
+  "Rotation is: stop the running 'cli-test' connector (it keeps connecting with the old ID), start it once " +
+  "with your usual command plus --new-id (keep your --auth/--lease/--max-lease/--notify/--cwd flags), " +
+  "then re-pair every space with `connector set cli-test <new id>`.";
+
+const OTP_OFF_WARNING =
+  "OTP auth is off in this run. If you normally use --auth otp, stop this connector and start it " +
+  "again with your usual flags (without --new-id) before re-pairing.";
 
 test("first run stores a secret, derives the printed ID from it, and never prints the secret", async () => {
   const r = await startCli(["cli-test", "--url", UNREACHABLE_URL], /^Working directory: /m);
@@ -268,6 +281,11 @@ test("--new-id on a legacy config writes a secret and derived ID, keeps slug and
   assert.equal(stored.key, deriveConnectorId(stored.secret!));
   assert.equal(statSync(join(home, ".horizon-connector", "cli-test.json")).mode & 0o777, 0o600);
   assert.match(r.stdout, new RegExp(`^New Connector ID for 'cli-test': ${stored.key}$`, "m"));
+  const lines = r.stdout.split("\n");
+  assert.ok(lines.includes("Re-pair every space that uses 'cli-test'; until you do, those spaces route to the old ID."), r.stdout);
+  assert.ok(lines.includes(ROTATION_STEPS), r.stdout);
+  assert.ok(lines.includes(OTP_OFF_WARNING), r.stdout);
+  assert.doesNotMatch(r.stdout, /no longer connects/);
   assert.match(r.stdout, new RegExp(`connector set cli-test ${stored.key}$`, "m"));
   assert.match(r.stdout, new RegExp(`^Horizon server: ${UNREACHABLE_URL}$`, "m"));
   assert.doesNotMatch(r.stdout, /legacy/);
@@ -309,4 +327,75 @@ test("--new-id is not accepted as a flag value", async () => {
   assert.equal(r.code, 1);
   assert.match(r.stderr, /^--cwd requires a value$/m);
   assert.ok(wroteNoConfig(r.home));
+});
+
+test("usage text describes the --new-id procedure", async () => {
+  const r = await runCli([]);
+  assert.equal(r.code, 1);
+  assert.match(r.stdout, /Stop the running connector, start it once with your\n\s+usual command plus --new-id \(keep --auth\/--lease\/--max-lease\/\n\s+--notify\/--cwd\), then re-pair every space: connector set <slug> <new id>\./);
+});
+
+test("--new-id with --auth otp rotates in the same invocation and still requires a lease", async () => {
+  // A legacy config pointing at a local server that, once the rotated daemon
+  // connects, asks it to run a command without a lease.
+  const server = createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const upgrades: IncomingMessage[] = [];
+  const frames: any[] = [];
+  let uplink: WebSocket | null = null;
+  server.on("upgrade", (req, socket, head) => {
+    upgrades.push(req);
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      uplink = ws;
+      ws.on("message", (data) => {
+        const frame = JSON.parse(data.toString());
+        frames.push(frame);
+        if (frame.type === "ready") {
+          ws.send(JSON.stringify({ type: "start", commandId: "c1", cmd: ["echo", "pwned"], spaceId: "space-1" }));
+        }
+      });
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const home = writeLegacyConfig("cli-test", url, "aB3dE6fG9hJk");
+  const child = spawn(process.execPath, [
+    "--import", "tsx", "src/index.ts", "cli-test", "--new-id", "--auth", "otp", "--notify", "ntfy:t", "--lease", "30m",
+  ], { cwd: process.cwd(), env: { ...process.env, HOME: home }, stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "";
+  child.stdout.on("data", (d: Buffer) => { stdout += d.toString("utf8"); });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`no reply to start; stdout:\n${stdout}`)), 20_000);
+      child.on("exit", (code) => { clearTimeout(timer); reject(new Error(`daemon exited ${code}\n${stdout}`)); });
+      const poll = setInterval(() => {
+        if (frames.some((f) => f.commandId === "c1")) { clearInterval(poll); clearTimeout(timer); resolve(); }
+      }, 20);
+    });
+    const stored = readConfig(home, "cli-test");
+    assert.equal(stored.key, deriveConnectorId(stored.secret!));
+    assert.equal(upgrades[0].url, `/connector/${stored.key}/uplink`);
+    assert.equal(upgrades[0].headers.authorization, `Bearer ${stored.secret}`);
+    assert.deepEqual(frames.find((f) => f.commandId === "c1"), {
+      type: "error",
+      commandId: "c1",
+      code: "auth_required",
+      message: "connector authorization required; run: connector renew",
+    });
+    assert.ok(!frames.some((f) => f.commandId === "c1" && f.type === "started"), "must not run the command");
+    assert.match(stdout, /^Auth: ENABLED \(otp\), lease default 30m, max 30m, notify https:\/\/ntfy\.sh\/t$/m);
+    assert.match(stdout, /^\[cmd:c1\] denied: /m);
+    const lines = stdout.split("\n");
+    assert.ok(lines.includes("Re-pair every space that uses 'cli-test'; until you do, those spaces route to the old ID."), stdout);
+    assert.ok(lines.includes(ROTATION_STEPS), stdout);
+    assert.ok(!lines.includes(OTP_OFF_WARNING), "no OTP warning when --auth otp is kept");
+    assert.ok(!stdout.includes(stored.secret!), "secret must not be printed");
+  } finally {
+    child.removeAllListeners("exit");
+    child.kill("SIGKILL");
+    (uplink as WebSocket | null)?.terminate();
+    wss.close();
+    server.closeAllConnections();
+    server.close();
+  }
 });

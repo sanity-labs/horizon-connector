@@ -230,19 +230,25 @@ Every uplink presents the secret in the `Authorization: Bearer` header of the We
 
 **Rotating.** To replace the secret and ID, for example after the config file may have been copied:
 
-```sh
-npx -y github:sanity-labs/horizon-connector my-host --new-id
-```
+1. Stop the running connector (for example `systemctl stop`, `launchctl bootout`, or Ctrl-C). Rewriting the config does not stop a process that is already running; it keeps connecting with the old ID.
+2. Start it once with your usual command plus `--new-id`. Keep every flag you normally pass: `--auth otp`, `--lease`, `--max-lease`, `--notify`, `--cwd`. OTP auth is configured only on the command line, so a bare `--new-id` run serves commands without lease approval.
 
-This writes a new secret and Connector ID, keeps the slug and server URL, prints the `connector set my-host <new id>` line, and keeps running. Run that line in every space that used the old ID. Once no space is paired with the old ID, nothing is routed to it, so a leaked old secret receives nothing. There is no separate revocation step; re-pairing is the revocation.
+   ```sh
+   npx -y github:sanity-labs/horizon-connector my-host --new-id \
+     --auth otp --lease 8h --notify ntfy:<your-topic> --cwd /path/to/workdir
+   ```
+
+3. Re-pair every space that uses the connector with the printed line: `connector set my-host <new id>`. Until you do, those spaces route to the old ID.
+
+`--new-id` writes a new secret and Connector ID, keeps the slug and server URL, prints the `connector set` line, and keeps running with the flags you gave it. Later starts (including a service unit) use the new ID without `--new-id`. Once no space is paired with the old ID, nothing is routed to it, so a leaked old secret receives nothing. There is no separate revocation step; re-pairing is the revocation.
 
 **Legacy Connector IDs.** Connectors created by earlier releases have a 12-character ID and no secret. They keep working unchanged during a migration window, and on every start the connector prints:
 
 ```text
-This Connector ID is a legacy, unauthenticated ID. Before <cutoff> run `horizon-connector <slug> --new-id` and re-pair with `connector set <slug> <new id>` in each space.
+This Connector ID is a legacy, unauthenticated ID. Before <cutoff>: stop this connector, start it once with your usual command plus --new-id (keep your --auth/--lease/--max-lease/--notify/--cwd flags), then re-pair every space with `connector set <slug> <new id>`.
 ```
 
-After the window Horizon refuses legacy uplinks, and the refusal message says to update the connector and re-pair. Upgrade with `--new-id` and re-pair before then.
+After the window Horizon refuses legacy uplinks, and the refusal message says to update the connector and re-pair. Rotate as above before then.
 
 ## Common flags
 
@@ -256,7 +262,9 @@ After the window Horizon refuses legacy uplinks, and the refusal message says to
 --notify ntfy:<topic>  Send OTPs to an ntfy.sh topic.
 --notify ntfy:<url>    Send OTPs to a full ntfy URL, useful for private ntfy servers.
 --new-id               Generate a new secret and Connector ID, keeping slug and URL,
-                       then run. Re-pair each space with the printed connector set line.
+                       then run. Stop the running connector first, add --new-id to
+                       your usual command (keep --auth/--lease/--max-lease/--notify/
+                       --cwd), then re-pair every space: connector set <slug> <new id>.
 --url <url>            Advanced. Horizon server URL, default https://horizon.sanity.io.
                        Stored on first run; pass it again to change the stored value.
 ```
@@ -375,7 +383,7 @@ Check the connector logs and verify:
 
 ### `Connection refused: HTTP 401: …` or `HTTP 409: …`
 
-Horizon refused the uplink and the message after the status says why. A 401 means the connector presented no secret or the wrong one for its Connector ID (for example a hand-edited config), or, after the legacy window, that a legacy ID is no longer accepted: run with `--new-id` and re-pair. A 409 on a legacy ID means another connection for that ID is still live; the connector retries with backoff and gets in once the stale connection times out. Rotating to an `hc1_` ID with `--new-id` avoids both.
+Horizon refused the uplink and the message after the status says why. A 401 means the connector presented no secret or the wrong one for its Connector ID (for example a hand-edited config), or, after the legacy window, that a legacy ID is no longer accepted: rotate with `--new-id` and re-pair as described in [Connector IDs and rotation](#connector-ids-and-rotation). A 409 on a legacy ID means another connection for that ID is still live; the connector retries with backoff and gets in once the stale connection times out. Rotating to an `hc1_` ID with `--new-id` avoids both.
 
 ### `Connector '<slug>' requires authorization`
 

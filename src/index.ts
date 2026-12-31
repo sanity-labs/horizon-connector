@@ -646,7 +646,9 @@ function main() {
     console.log("            self-hosted Horizon or to change a stored URL)");
     console.log("  --cwd     Working directory for command execution (default: current dir)");
     console.log("  --new-id  Generate a new secret and Connector ID (rotation, or upgrading a");
-    console.log("            legacy ID); re-pair each space with the printed connector set line.");
+    console.log("            legacy ID). Stop the running connector, start it once with your");
+    console.log("            usual command plus --new-id (keep --auth/--lease/--max-lease/");
+    console.log("            --notify/--cwd), then re-pair every space: connector set <slug> <new id>.");
     console.log("  --auth    Enable opt-in lease-token auth ('otp'). Off by default.");
     console.log("  --lease   Default lease duration when a request omits one (default 8h; finite).");
     console.log("  --max-lease");
@@ -711,7 +713,18 @@ function main() {
     saveConfig(config);
     if (url) config.url = url;
     console.log(`New Connector ID for '${slug}': ${config.key}`);
-    console.log("The previous Connector ID no longer connects from this machine.");
+    console.log(`Re-pair every space that uses '${slug}'; until you do, those spaces route to the old ID.`);
+    console.log(
+      `Rotation is: stop the running '${slug}' connector (it keeps connecting with the old ID), start it once ` +
+        "with your usual command plus --new-id (keep your --auth/--lease/--max-lease/--notify/--cwd flags), " +
+        `then re-pair every space with \`connector set ${slug} <new id>\`.`,
+    );
+    if (!authority) {
+      console.log(
+        "OTP auth is off in this run. If you normally use --auth otp, stop this connector and start it " +
+          "again with your usual flags (without --new-id) before re-pairing.",
+      );
+    }
     console.log(`\nRun in each Horizon space that uses it: connector set ${slug} ${config.key}`);
     console.log("");
   } else if (config) {
@@ -719,8 +732,9 @@ function main() {
     console.log(`Horizon connector '${slug}' using stored Connector ID: ${config.key}`);
     if (!config.secret) {
       console.log(
-        `This Connector ID is a legacy, unauthenticated ID. Before ${LEGACY_ID_CUTOFF} run ` +
-          `\`horizon-connector ${slug} --new-id\` and re-pair with \`connector set ${slug} <new id>\` in each space.`,
+        `This Connector ID is a legacy, unauthenticated ID. Before ${LEGACY_ID_CUTOFF}: stop this connector, ` +
+          "start it once with your usual command plus --new-id (keep your --auth/--lease/--max-lease/--notify/--cwd flags), " +
+          `then re-pair every space with \`connector set ${slug} <new id>\`.`,
       );
     }
   } else {
