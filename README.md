@@ -20,20 +20,20 @@ You need Node.js 20 or newer on the machine, and access to a Horizon space where
 
    ```text
    New Horizon connector 'laptop' created.
-   Connector ID: aB3dE6fG9hJk
+   Connector ID: hc1_4UCMj22a4rTF5d0J8UFVz-kE7Trk8zrHitKm_YS4efY
 
-   Run in your Horizon space: connector set laptop aB3dE6fG9hJk
+   Run in your Horizon space: connector set laptop hc1_4UCMj22a4rTF5d0J8UFVz-kE7Trk8zrHitKm_YS4efY
 
    Horizon server: https://horizon.sanity.io
    Working directory: /Users/you
-   Connecting to wss://horizon.sanity.io/connector/aB3dE6fG9hJk/uplink...
+   Connecting to wss://horizon.sanity.io/connector/hc1_4UCMj22a4rTF5d0J8UFVz-kE7Trk8zrHitKm_YS4efY/uplink...
    Connected. Ready for commands.
    ```
 
 2. **Register it in Horizon.** In your space, run the printed command:
 
    ```sh
-   connector set laptop aB3dE6fG9hJk
+   connector set laptop hc1_4UCMj22a4rTF5d0J8UFVz-kE7Trk8zrHitKm_YS4efY
    ```
 
 3. **Use it.** Agents in the space can now run commands on the machine:
@@ -60,7 +60,7 @@ The package also exposes a `horizon-connector` binary after install.
 ## Concepts
 
 - **Slug**: the local name for this connector, for example `gpu-box`, `basement-server`, or `laptop`. Lowercase letters, digits, and hyphens.
-- **Connector ID**: the generated identifier used to register and route to this connector. The connector stores it in `~/.horizon-connector/<slug>.json`. Treat the file as private operational config, but the ID is not the main access-control boundary.
+- **Connector ID**: the generated identifier used to register and route to this connector, for example `hc1_…` (47 characters). It is derived from a private daemon secret that never leaves `~/.horizon-connector/<slug>.json`, so only this machine can connect under it. The ID itself is not secret. See [Connector IDs and rotation](#connector-ids-and-rotation).
 - **Horizon-side registration**: the paired space must run `connector set <slug> <connector-id>` once. The same Connector ID can be registered in several spaces, under any slug each space likes.
 - **Lease auth**: optional OTP approval layer. When enabled, shell exec fails closed until a human approves a lease. Leases are time-boxed by default; the operator's `--max-lease` policy decides whether agents may request longer or indefinite leases.
 
@@ -214,9 +214,35 @@ The connector stores configuration at:
 ~/.horizon-connector/<slug>.json
 ```
 
-The file contains the slug, the Horizon server URL, and the Connector ID, and should be mode `0600`.
+The file contains the slug, the Horizon server URL, the Connector ID, and the daemon secret, and is written with mode `0600`. The secret is private: anyone holding it can connect as this connector. The connector never prints or logs it.
 
 Preserve this file to preserve connector identity. If you delete it, the connector generates a new Connector ID and Horizon must run `connector set <slug> <new-connector-id>` again.
+
+## Connector IDs and rotation
+
+On first run the connector creates a daemon secret (32 random bytes) and derives the Connector ID from it:
+
+```text
+hc1_ + base64url(sha256("horizon-connector-id:v1:" + secret))
+```
+
+Every uplink presents the secret in the `Authorization: Bearer` header of the WebSocket upgrade, never in the URL. Horizon recomputes the ID from it and refuses an uplink for an `hc1_` ID that comes without the matching secret, so knowing a Connector ID is not enough to impersonate the connector. Pairing is unchanged: `connector set <slug> <connector-id>`.
+
+**Rotating.** To replace the secret and ID, for example after the config file may have been copied:
+
+```sh
+npx -y github:sanity-labs/horizon-connector my-host --new-id
+```
+
+This writes a new secret and Connector ID, keeps the slug and server URL, prints the `connector set my-host <new id>` line, and keeps running. Run that line in every space that used the old ID. Once no space is paired with the old ID, nothing is routed to it, so a leaked old secret receives nothing. There is no separate revocation step; re-pairing is the revocation.
+
+**Legacy Connector IDs.** Connectors created by earlier releases have a 12-character ID and no secret. They keep working unchanged during a migration window, and on every start the connector prints:
+
+```text
+This Connector ID is a legacy, unauthenticated ID. Before <cutoff> run `horizon-connector <slug> --new-id` and re-pair with `connector set <slug> <new id>` in each space.
+```
+
+After the window Horizon refuses legacy uplinks, and the refusal message says to update the connector and re-pair. Upgrade with `--new-id` and re-pair before then.
 
 ## Common flags
 
@@ -229,6 +255,8 @@ Preserve this file to preserve connector identity. If you delete it, the connect
                        Longest lease an agent may request. Defaults to --lease.
 --notify ntfy:<topic>  Send OTPs to an ntfy.sh topic.
 --notify ntfy:<url>    Send OTPs to a full ntfy URL, useful for private ntfy servers.
+--new-id               Generate a new secret and Connector ID, keeping slug and URL,
+                       then run. Re-pair each space with the printed connector set line.
 --url <url>            Advanced. Horizon server URL, default https://horizon.sanity.io.
                        Stored on first run; pass it again to change the stored value.
 ```
@@ -345,6 +373,10 @@ Check the connector logs and verify:
 - The space ran `connector set` with the same Connector ID the connector printed and stored in `~/.horizon-connector/<slug>.json`.
 - You preserved `~/.horizon-connector/<slug>.json` if you moved the connector to a new machine or user.
 
+### `Connection refused: HTTP 401: …` or `HTTP 409: …`
+
+Horizon refused the uplink and the message after the status says why. A 401 means the connector presented no secret or the wrong one for its Connector ID (for example a hand-edited config), or, after the legacy window, that a legacy ID is no longer accepted: run with `--new-id` and re-pair. A 409 on a legacy ID means another connection for that ID is still live; the connector retries with backoff and gets in once the stale connection times out. Rotating to an `hc1_` ID with `--new-id` avoids both.
+
 ### `Connector '<slug>' requires authorization`
 
 This is expected when OTP auth is enabled and there is no active lease. Run:
@@ -387,7 +419,7 @@ Start the connector with an explicit working directory:
 ## Security model in this version
 
 - The connector dials outbound; no inbound port is required.
-- Routing uses the Connector ID stored in `~/.horizon-connector/<slug>.json`; when OTP auth is enabled, OTP approval grants the time-limited lease that authorizes shell exec.
+- Routing uses the Connector ID stored in `~/.horizon-connector/<slug>.json`. An `hc1_` Connector ID can only be connected by the holder of the daemon secret in that file; legacy 12-character IDs are unauthenticated and should be rotated with `--new-id`; when OTP auth is enabled, OTP approval grants the time-limited lease that authorizes shell exec.
 - OTP lease auth is opt-in.
 - With OTP auth enabled, exec fails closed without an active lease.
 - OTP approval grants a lease for shell exec from the paired Horizon space. The lease duration is fixed by the connector's `--lease`/`--max-lease` policy and shown in the approval message; requests above the maximum are rejected, never shortened.
@@ -429,7 +461,7 @@ cp -p ~/.nuum/my-host.json ~/.horizon-connector/my-host.json
 chmod 600 ~/.horizon-connector/my-host.json
 ```
 
-Then start `horizon-connector my-host` instead. No re-registration in Horizon is needed.
+Then start `horizon-connector my-host` instead. No re-registration in Horizon is needed. If the copied config has a legacy Connector ID, the connector prints the legacy notice; rotate with `--new-id` as described in [Connector IDs and rotation](#connector-ids-and-rotation).
 
 ## Development
 
