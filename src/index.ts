@@ -108,6 +108,23 @@ function saveConfig(config: ConnectConfig): void {
   }
 }
 
+/**
+ * True when uplinks to `url` would carry the Bearer secret in cleartext off
+ * this machine: http:// (or ws://) to anything but loopback (127.0.0.0/8, ::1,
+ * localhost).
+ */
+function isCleartextRemote(url: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false; // not a URL the uplink can dial either
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "ws:") return false;
+  const host = parsed.hostname.toLowerCase();
+  return !(host === "localhost" || host === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host));
+}
+
 /** A fresh secret and the Connector ID derived from it. */
 function newIdentity(): { secret: string; key: string } {
   const secret = generateSecret();
@@ -705,6 +722,16 @@ function main() {
   }
 
   let config = loadConfig(slug);
+
+  // Checked before anything is written: a first run and --new-id create a secret.
+  const targetUrl = url ?? config?.url ?? DEFAULT_URL;
+  if ((!config || newId || config.secret) && isCleartextRemote(targetUrl)) {
+    console.error(
+      `Refusing to send the connector secret in cleartext to ${targetUrl}. ` +
+        "Use an https:// URL (http:// is only allowed for localhost, 127.0.0.0/8 and ::1).",
+    );
+    process.exit(1);
+  }
 
   // The secret is written only to the 0600 config file and never printed.
   if (config && newId) {

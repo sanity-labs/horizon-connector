@@ -60,7 +60,7 @@ The package also exposes a `horizon-connector` binary after install.
 ## Concepts
 
 - **Slug**: the local name for this connector, for example `gpu-box`, `basement-server`, or `laptop`. Lowercase letters, digits, and hyphens.
-- **Connector ID**: the generated identifier used to register and route to this connector, for example `hc1_…` (47 characters). It is derived from a private daemon secret that never leaves `~/.horizon-connector/<slug>.json`, so only this machine can connect under it. The ID itself is not secret. See [Connector IDs and rotation](#connector-ids-and-rotation).
+- **Connector ID**: the generated identifier used to register and route to this connector, for example `hc1_…` (47 characters). It is derived from a private daemon secret kept in `~/.horizon-connector/<slug>.json` and sent only to the Horizon server, so connecting under the ID requires that secret. The ID is not a credential, but it is not an authorization either: share it only with the spaces you pair. See [Connector IDs and rotation](#connector-ids-and-rotation).
 - **Horizon-side registration**: the paired space must run `connector set <slug> <connector-id>` once. The same Connector ID can be registered in several spaces, under any slug each space likes.
 - **Lease auth**: optional OTP approval layer. When enabled, shell exec fails closed until a human approves a lease. Leases are time-boxed by default; the operator's `--max-lease` policy decides whether agents may request longer or indefinite leases.
 
@@ -214,7 +214,11 @@ The connector stores configuration at:
 ~/.horizon-connector/<slug>.json
 ```
 
-The file contains the slug, the Horizon server URL, the Connector ID, and the daemon secret, and is written with mode `0600`. The secret is private: anyone holding it can connect as this connector. The connector never prints or logs it.
+The file contains the slug, the Horizon server URL, the Connector ID, and the daemon secret, and is written with mode `0600` in a `0700` directory. The secret is private: anyone holding it can connect as this connector. The connector never prints or logs it.
+
+The file mode keeps out other OS users, not commands the connector runs. Approved commands run as the same user and can read the file, secret included. If a command may have exposed it, rotate with `--new-id` (see [Connector IDs and rotation](#connector-ids-and-rotation)).
+
+The secret travels to the Horizon server in the uplink's `Authorization` header, so the server URL must use TLS (`https://`). The connector refuses to start when a config with a secret points at an `http://` URL on any host other than loopback (`localhost`, `127.0.0.0/8`, `::1`).
 
 Preserve this file to preserve connector identity. If you delete it, the connector generates a new Connector ID and Horizon must run `connector set <slug> <new-connector-id>` again.
 
@@ -427,7 +431,7 @@ Start the connector with an explicit working directory:
 ## Security model in this version
 
 - The connector dials outbound; no inbound port is required.
-- Routing uses the Connector ID stored in `~/.horizon-connector/<slug>.json`. An `hc1_` Connector ID can only be connected by the holder of the daemon secret in that file; legacy 12-character IDs are unauthenticated and should be rotated with `--new-id`; when OTP auth is enabled, OTP approval grants the time-limited lease that authorizes shell exec.
+- Routing uses the Connector ID stored in `~/.horizon-connector/<slug>.json`. An `hc1_` Connector ID can only be connected by the holder of the daemon secret in that file (readable by the connector's OS user, including the commands it runs, and sent to the Horizon server only over TLS or loopback); legacy 12-character IDs are unauthenticated and should be rotated with `--new-id`; when OTP auth is enabled, OTP approval grants the time-limited lease that authorizes shell exec.
 - OTP lease auth is opt-in.
 - With OTP auth enabled, exec fails closed without an active lease.
 - OTP approval grants a lease for shell exec from the paired Horizon space. The lease duration is fixed by the connector's `--lease`/`--max-lease` policy and shown in the approval message; requests above the maximum are rejected, never shortened.

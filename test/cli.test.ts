@@ -28,9 +28,9 @@ after(() => {
   for (const home of homes) rmSync(home, { recursive: true, force: true });
 });
 
-function runCli(args: string[]): Promise<Run & { home: string }> {
-  const home = mkdtempSync(join(tmpdir(), "horizon-connector-cli-test-home-"));
-  homes.push(home);
+function runCli(args: string[], reuseHome?: string): Promise<Run & { home: string }> {
+  const home = reuseHome ?? mkdtempSync(join(tmpdir(), "horizon-connector-cli-test-home-"));
+  if (!reuseHome) homes.push(home);
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ["--import", "tsx", "src/index.ts", ...args], {
       cwd: process.cwd(),
@@ -398,4 +398,56 @@ test("--new-id with --auth otp rotates in the same invocation and still requires
     server.closeAllConnections();
     server.close();
   }
+});
+
+// --------------------------------------------------------------------
+// The Bearer secret never goes over cleartext http:// to another host.
+// --------------------------------------------------------------------
+
+const CLEARTEXT_REFUSAL = /^Refusing to send the connector secret in cleartext to http:\/\/example\.com\. Use an https:\/\/ URL \(http:\/\/ is only allowed for localhost, 127\.0\.0\.0\/8 and ::1\)\.$/m;
+
+test("a first run with an http:// URL to a non-loopback host refuses to start and writes nothing", async () => {
+  for (const remote of ["http://example.com", "http://10.0.0.1:8080", "http://127.0.0.1.example.com", "http://[::ffff:127.0.0.1]"]) {
+    const r = await runCli(["cli-test", "--url", remote]);
+    assert.equal(r.code, 1, `${remote}: exit code`);
+    assert.match(r.stderr, /^Refusing to send the connector secret in cleartext to /m, remote);
+    assert.doesNotMatch(r.stdout, /Connecting to/, remote);
+    assert.ok(wroteNoConfig(r.home), `${remote}: must not write a config file`);
+  }
+});
+
+test("a stored secret refuses a stored or overriding http:// URL to a non-loopback host", async () => {
+  const first = await startCli(["cli-test", "--url", UNREACHABLE_URL], /^Working directory: /m);
+  const before = readFileSync(join(first.home, ".horizon-connector", "cli-test.json"), "utf8");
+  const override = await runCli(["cli-test", "--url", "http://example.com"], first.home);
+  assert.equal(override.code, 1);
+  assert.match(override.stderr, CLEARTEXT_REFUSAL);
+  assert.equal(readFileSync(join(first.home, ".horizon-connector", "cli-test.json"), "utf8"), before);
+
+  // Also when the cleartext URL is the stored one.
+  const stored = JSON.parse(before);
+  writeFileSync(join(first.home, ".horizon-connector", "cli-test.json"), JSON.stringify({ ...stored, url: "http://example.com" }));
+  const r = await runCli(["cli-test"], first.home);
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, CLEARTEXT_REFUSAL);
+});
+
+test("--new-id on a legacy config with a non-loopback http:// URL refuses before writing a secret", async () => {
+  const home = writeLegacyConfig("cli-test", "http://example.com", "aB3dE6fG9hJk");
+  const before = readFileSync(join(home, ".horizon-connector", "cli-test.json"), "utf8");
+  const r = await runCli(["cli-test", "--new-id"], home);
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, CLEARTEXT_REFUSAL);
+  assert.equal(readFileSync(join(home, ".horizon-connector", "cli-test.json"), "utf8"), before);
+});
+
+test("loopback http:// URLs are allowed with a secret; a legacy config may keep a remote http:// URL", async () => {
+  for (const local of ["http://127.0.0.1:9", "http://127.8.9.10:9", "http://[::1]:9", "http://localhost:9"]) {
+    const r = await startCli(["cli-test", "--url", local], /^Working directory: /m);
+    assert.match(r.stdout, new RegExp(`^Horizon server: ${local.replace(/[.[\]]/g, "\\$&")}$`, "m"), local);
+  }
+  // A legacy config sends no secret, so its stored URL is left alone.
+  const home = writeLegacyConfig("cli-test", "http://example.invalid", "aB3dE6fG9hJk");
+  const legacy = await startCli(["cli-test"], /^Working directory: /m, home);
+  assert.match(legacy.stdout, /^Horizon server: http:\/\/example\.invalid$/m);
 });
