@@ -4,27 +4,33 @@
  * server) and dials into the Horizon connector-provider over a reverse
  * WebSocket, allowing agents to execute commands on this machine.
  *
- * Usage: horizon-connector <slug> [--url <server-url>] [--cwd /path]
+ * Usage: horizon-connector <slug> [--url <server-url>] [--cwd /path] [--new-id]
  *             [--auth otp --lease 8h [--max-lease 2d|indefinitely] --notify ntfy:<topic-or-url>]
  *
  * `--url` defaults to the hosted Horizon service (DEFAULT_URL) on first run
  * and is only needed for self-hosted or non-production deployments.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
-import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
 import { spawn } from "node:child_process";
 import WebSocket from "ws";
 import { CommandFlow } from "./command-flow.js";
 import { BOUNDED_TRANSFER, TRANSFER_WIRE_BYTES } from "./flow-control.js";
 import { LeaseAuthority } from "./auth.js";
+import { deriveConnectorId, generateSecret } from "./identity.js";
 import { parseNotifyConfig, createNtfyNotifier } from "./ntfy.js";
 import { formatLeaseDuration, isValidLeaseDurationMs, parseLeaseDuration, } from "./lease-duration.js";
 // --- Config storage ---
 /** Hosted Horizon. Used on first run when `--url` is omitted; stored in the config file. */
 const DEFAULT_URL = "https://horizon.sanity.io";
+/**
+ * Last day legacy (secret-less) Connector IDs are guaranteed to keep working;
+ * after it the provider may refuse id-only uplinks. Placeholder until the
+ * migration window is announced.
+ */
+const LEGACY_ID_CUTOFF = "2027-02-15";
 function configDir() {
     const dir = join(homedir(), ".horizon-connector");
     if (!existsSync(dir))
@@ -46,10 +52,15 @@ function loadConfig(slug) {
     }
 }
 function saveConfig(config) {
-    writeFileSync(configPath(config.slug), JSON.stringify(config, null, 2) + "\n", { mode: 0o600 });
+    const path = configPath(config.slug);
+    writeFileSync(path, JSON.stringify(config, null, 2) + "\n", { mode: 0o600 });
+    // `mode` only applies on create; a rewritten file holding a secret must be 0600 too.
+    chmodSync(path, 0o600);
 }
-function generateKey() {
-    return randomBytes(9).toString("base64url").slice(0, 12);
+/** A fresh secret and the Connector ID derived from it. */
+function newIdentity() {
+    const secret = generateSecret();
+    return { secret, key: deriveConnectorId(secret) };
 }
 // --- Running commands (multiplexed by commandId) ---
 const SIGKILL_DELAY = 5_000;
@@ -284,8 +295,12 @@ function connect(config, cwd, authority) {
     function tryConnect() {
         const wsUrl = config.url.replace(/^http/, "ws") + "/connector/" + config.key + "/uplink";
         console.log(`Connecting to ${wsUrl}...`);
-        const socket = ws = new WebSocket(wsUrl);
-        // A refused upgrade (e.g. 503 at a connection limit) carries a plain-text
+        // The secret proves ownership of the Connector ID; legacy configs have
+        // none and send no header. Never in the URL, never logged.
+        const headers = config.secret ? { Authorization: "Bearer " + config.secret } : undefined;
+        const socket = ws = new WebSocket(wsUrl, { headers });
+        // A refused upgrade (e.g. 503 at a connection limit, 401 for a missing or
+        // wrong secret, 409 for a live legacy uplink) carries a plain-text
         // body saying which limit and what to do; print it, then let onclose retry.
         // The body may never finish, so whichever of end/close/error/timeout comes
         // first prints and terminates, once; terminate() fires onclose.
@@ -472,16 +487,19 @@ function main() {
     let leaseArg = "8h";
     let maxLeaseArg;
     let notifyArg;
+    let newId = false;
     // Every value-taking flag must be followed by its value. A flag with
     // nothing after it, or with another recognized value-taking flag in its
     // value position, is a malformed invocation, not an omission, so it fails
     // closed here instead of being silently ignored (e.g. a trailing
     // `--max-lease` must not quietly collapse to "max equals --lease", and
     // `--notify --auth otp` must not swallow `--auth` and start unauthenticated).
+    // Boolean flags are never a value either (`--cwd --new-id`).
     const VALUE_FLAGS = ["--url", "--cwd", "--auth", "--lease", "--max-lease", "--notify"];
+    const BOOLEAN_FLAGS = ["--new-id"];
     const valueAfter = (i) => {
         const next = args[i + 1];
-        if (next === undefined || VALUE_FLAGS.includes(next)) {
+        if (next === undefined || VALUE_FLAGS.includes(next) || BOOLEAN_FLAGS.includes(next)) {
             console.error(`${args[i]} requires a value`);
             process.exit(1);
         }
@@ -506,6 +524,9 @@ function main() {
         else if (args[i] === "--notify") {
             notifyArg = valueAfter(i++);
         }
+        else if (args[i] === "--new-id") {
+            newId = true;
+        }
         else if (!args[i].startsWith("-") && !slug) {
             slug = args[i];
         }
@@ -515,7 +536,7 @@ function main() {
         process.exit(1);
     }
     if (!slug) {
-        console.log("Usage: horizon-connector <slug> [--url <server-url>] [--cwd /path]");
+        console.log("Usage: horizon-connector <slug> [--url <server-url>] [--cwd /path] [--new-id]");
         console.log("            [--auth otp --lease 8h [--max-lease <duration|indefinitely>]");
         console.log("             --notify ntfy:<topic-or-url>]");
         console.log("");
@@ -523,6 +544,8 @@ function main() {
         console.log(`  --url     Horizon server URL (default: ${DEFAULT_URL}; only needed for`);
         console.log("            self-hosted Horizon or to change a stored URL)");
         console.log("  --cwd     Working directory for command execution (default: current dir)");
+        console.log("  --new-id  Generate a new secret and Connector ID (rotation, or upgrading a");
+        console.log("            legacy ID); re-pair each space with the printed connector set line.");
         console.log("  --auth    Enable opt-in lease-token auth ('otp'). Off by default.");
         console.log("  --lease   Default lease duration when a request omits one (default 8h; finite).");
         console.log("  --max-lease");
@@ -579,19 +602,35 @@ function main() {
         }
     }
     let config = loadConfig(slug);
-    if (config) {
+    // The secret is written only to the 0600 config file and never printed.
+    if (config && newId) {
+        // Only the identity changes on disk; --url stays a per-run override as below.
+        config = { ...config, ...newIdentity() };
+        saveConfig(config);
+        if (url)
+            config.url = url;
+        console.log(`New Connector ID for '${slug}': ${config.key}`);
+        console.log("The previous Connector ID no longer connects from this machine.");
+        console.log(`\nRun in each Horizon space that uses it: connector set ${slug} ${config.key}`);
+        console.log("");
+    }
+    else if (config) {
         if (url)
             config.url = url;
         console.log(`Horizon connector '${slug}' using stored Connector ID: ${config.key}`);
+        if (!config.secret) {
+            console.log(`This Connector ID is a legacy, unauthenticated ID. Before ${LEGACY_ID_CUTOFF} run ` +
+                `\`horizon-connector ${slug} --new-id\` and re-pair with \`connector set ${slug} <new id>\` in each space.`);
+        }
     }
     else {
-        // First run: default to hosted Horizon unless the operator points elsewhere.
-        const key = generateKey();
-        config = { slug, url: url ?? DEFAULT_URL, key };
+        // First run (--new-id is implied): default to hosted Horizon unless the
+        // operator points elsewhere.
+        config = { slug, url: url ?? DEFAULT_URL, ...newIdentity() };
         saveConfig(config);
         console.log(`New Horizon connector '${slug}' created.`);
-        console.log(`Connector ID: ${key}`);
-        console.log(`\nRun in your Horizon space: connector set ${slug} ${key}`);
+        console.log(`Connector ID: ${config.key}`);
+        console.log(`\nRun in your Horizon space: connector set ${slug} ${config.key}`);
         console.log("");
     }
     console.log(`Horizon server: ${config.url}`);
