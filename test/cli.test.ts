@@ -8,10 +8,11 @@
 
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
+import { deriveConnectorId } from "../src/identity.js";
 
 interface Run {
   code: number | null;
@@ -88,7 +89,7 @@ function startCli(args: string[], until: RegExp, reuseHome?: string): Promise<{ 
 /** Closed loopback port: connection refused, so the daemon retries forever without leaving the machine. */
 const UNREACHABLE_URL = "http://127.0.0.1:9";
 
-function readConfig(home: string, slug: string): { slug: string; url: string; key: string } {
+function readConfig(home: string, slug: string): { slug: string; url: string; key: string; secret?: string } {
   return JSON.parse(readFileSync(join(home, ".horizon-connector", `${slug}.json`), "utf8"));
 }
 
@@ -137,8 +138,8 @@ const HOSTED_HORIZON = "https://horizon.sanity.io";
 test("first run without --url targets hosted Horizon and stores that URL", async () => {
   const r = await startCli(["cli-test"], /^Working directory: /m);
   assert.match(r.stdout, /^New Horizon connector 'cli-test' created\.$/m);
-  assert.match(r.stdout, /^Connector ID: [A-Za-z0-9_-]{12}$/m);
-  assert.match(r.stdout, /^Run in your Horizon space: connector set cli-test [A-Za-z0-9_-]{12}$/m);
+  assert.match(r.stdout, /^Connector ID: hc1_[A-Za-z0-9_-]{43}$/m);
+  assert.match(r.stdout, /^Run in your Horizon space: connector set cli-test hc1_[A-Za-z0-9_-]{43}$/m);
   assert.match(r.stdout, new RegExp(`^Horizon server: ${HOSTED_HORIZON}$`, "m"));
   assert.equal(readConfig(r.home, "cli-test").url, HOSTED_HORIZON);
 });
@@ -210,4 +211,81 @@ test("positive control: ordinary values in every position, including adjacent fl
   ], /^Working directory: /m);
   assert.match(r.stdout, /^Auth: ENABLED \(otp\), lease default 30m, max 2h, notify https:\/\/ntfy\.sh\/t$/m);
   assert.match(r.stdout, new RegExp(`^Working directory: ${process.cwd().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"));
+});
+
+// --------------------------------------------------------------------
+// Authenticated identity (HRZN-910): secret-derived IDs, legacy notice,
+// rotation with --new-id. The secret is never printed.
+// --------------------------------------------------------------------
+
+function writeLegacyConfig(slug: string, url: string, key: string): string {
+  const home = mkdtempSync(join(tmpdir(), "horizon-connector-cli-test-home-"));
+  homes.push(home);
+  mkdirSync(join(home, ".horizon-connector"));
+  writeFileSync(join(home, ".horizon-connector", `${slug}.json`), JSON.stringify({ slug, url, key }, null, 2) + "\n", { mode: 0o644 });
+  return home;
+}
+
+const LEGACY_NOTICE =
+  "This Connector ID is a legacy, unauthenticated ID. Before 2027-02-15 run `horizon-connector cli-test --new-id` " +
+  "and re-pair with `connector set cli-test <new id>` in each space.";
+
+test("first run stores a secret, derives the printed ID from it, and never prints the secret", async () => {
+  const r = await startCli(["cli-test", "--url", UNREACHABLE_URL], /^Working directory: /m);
+  const stored = readConfig(r.home, "cli-test");
+  assert.match(stored.secret ?? "", /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(stored.key, deriveConnectorId(stored.secret!));
+  assert.match(r.stdout, new RegExp(`^Connector ID: ${stored.key}$`, "m"));
+  assert.equal(statSync(join(r.home, ".horizon-connector", "cli-test.json")).mode & 0o777, 0o600);
+  assert.ok(!(r.stdout + r.stderr).includes(stored.secret!), "secret must not be printed");
+  assert.doesNotMatch(r.stdout, /legacy/);
+
+  const again = await startCli(["cli-test"], /^Working directory: /m, r.home);
+  assert.match(again.stdout, new RegExp(`^Horizon connector 'cli-test' using stored Connector ID: ${stored.key}$`, "m"));
+  assert.doesNotMatch(again.stdout, /legacy/);
+  assert.ok(!(again.stdout + again.stderr).includes(stored.secret!), "secret must not be printed");
+  assert.deepEqual(readConfig(r.home, "cli-test"), stored);
+});
+
+test("a legacy config keeps its ID and file unchanged and prints the migration notice", async () => {
+  const home = writeLegacyConfig("cli-test", UNREACHABLE_URL, "aB3dE6fG9hJk");
+  const before = readFileSync(join(home, ".horizon-connector", "cli-test.json"), "utf8");
+  const r = await startCli(["cli-test"], /^Working directory: /m, home);
+  assert.match(r.stdout, /^Horizon connector 'cli-test' using stored Connector ID: aB3dE6fG9hJk$/m);
+  assert.ok(r.stdout.split("\n").includes(LEGACY_NOTICE), r.stdout);
+  assert.equal(readFileSync(join(home, ".horizon-connector", "cli-test.json"), "utf8"), before);
+});
+
+test("--new-id on a legacy config writes a secret and derived ID, keeps slug and url, and keeps running", async () => {
+  const home = writeLegacyConfig("cli-test", UNREACHABLE_URL, "aB3dE6fG9hJk");
+  const r = await startCli(["cli-test", "--new-id"], /^Working directory: /m, home);
+  const stored = readConfig(home, "cli-test");
+  assert.equal(stored.slug, "cli-test");
+  assert.equal(stored.url, UNREACHABLE_URL);
+  assert.match(stored.secret ?? "", /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(stored.key, deriveConnectorId(stored.secret!));
+  assert.equal(statSync(join(home, ".horizon-connector", "cli-test.json")).mode & 0o777, 0o600);
+  assert.match(r.stdout, new RegExp(`^New Connector ID for 'cli-test': ${stored.key}$`, "m"));
+  assert.match(r.stdout, new RegExp(`connector set cli-test ${stored.key}$`, "m"));
+  assert.match(r.stdout, new RegExp(`^Horizon server: ${UNREACHABLE_URL}$`, "m"));
+  assert.doesNotMatch(r.stdout, /legacy/);
+  assert.ok(!(r.stdout + r.stderr).includes(stored.secret!), "secret must not be printed");
+});
+
+test("--new-id rotates an authenticated identity", async () => {
+  const first = await startCli(["cli-test", "--url", UNREACHABLE_URL], /^Working directory: /m);
+  const old = readConfig(first.home, "cli-test");
+  await startCli(["cli-test", "--new-id"], /^Working directory: /m, first.home);
+  const rotated = readConfig(first.home, "cli-test");
+  assert.notEqual(rotated.secret, old.secret);
+  assert.notEqual(rotated.key, old.key);
+  assert.equal(rotated.key, deriveConnectorId(rotated.secret!));
+  assert.equal(rotated.url, old.url);
+});
+
+test("--new-id is not accepted as a flag value", async () => {
+  const r = await runCli(["cli-test", "--cwd", "--new-id"]);
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /^--cwd requires a value$/m);
+  assert.ok(wroteNoConfig(r.home));
 });
